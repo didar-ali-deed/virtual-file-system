@@ -213,6 +213,7 @@ void rmdir_vfs(const char* name) {
                 return;
             }
 
+            clear_links_to_subtree(root, child);
             remove_node(child);
             remove_child(current, i);
             return;
@@ -329,37 +330,51 @@ void chown_vfs(const char* name, const char* owner) {
     printf("File or directory not found: %s\n", name);
 }
 
-void pwd_vfs() {
-    char path[1024] = "";
-    Node* temp = current;
-
-    while (temp != NULL) {
-        char segment[MAX_NAME_LEN + 2];
-        sprintf(segment, "/%s", temp->name);
-        memmove(path + strlen(segment), path, strlen(path) + 1);
-        memcpy(path, segment, strlen(segment));
-        temp = temp->parent;
+void pwd_vfs(void) {
+    Node *nodes[1024];
+    size_t count = 0;
+    for (Node *node = current; node != NULL && node->parent != NULL; node = node->parent) {
+        if (count == sizeof(nodes) / sizeof(nodes[0])) {
+            printf("Path is too deep to display safely.\n");
+            return;
+        }
+        nodes[count++] = node;
     }
 
+    char path[1024];
+    size_t used = 0;
+    path[used++] = '/';
+    for (size_t i = count; i > 0; i--) {
+        size_t length = strlen(nodes[i - 1]->name);
+        if (used + length + (i > 1 ? 1 : 0) >= sizeof(path)) {
+            printf("Path is too long to display safely.\n");
+            return;
+        }
+        memcpy(path + used, nodes[i - 1]->name, length);
+        used += length;
+        if (i > 1) path[used++] = '/';
+    }
+    path[used] = '\0';
     printf("%s\n", path);
 }
 
-void find_recursive(Node* node, const char* name, char* path) {
+void find_recursive(Node *node, const char *name, const char *path) {
+    if (node == NULL) return;
     char current_path[1024];
-    sprintf(current_path, "%s/%s", path, node->name);
+    int written = snprintf(current_path, sizeof(current_path), "%s/%s", path, node->name);
+    if (written < 0 || (size_t)written >= sizeof(current_path)) return;
 
-    if (strcmp(node->name, name) == 0) {
+    if (strcmp(node->name, name) == 0)
         printf("Found: %s\n", current_path);
-    }
 
     if (node->type == DIR_TYPE) {
-        for (int i = 0; i < node->child_count; i++) {
+        for (int i = 0; i < node->child_count; i++)
             find_recursive(node->children[i], name, current_path);
-        }
     }
 }
 
-void find_vfs(const char* name) {
+void find_vfs(const char *name) {
+    if (current == NULL || name == NULL) return;
     find_recursive(current, name, "");
 }
 
@@ -434,8 +449,8 @@ void write_node(FILE* fp, Node* node) {
 
     if (node->type == FILE_TYPE && node->content.file_content != NULL)
         fprintf(fp, "%s\n", node->content.file_content);
-    else if (node->type == SYMLINK_TYPE && node->content.link_target != NULL)
-        fprintf(fp, "%s\n", node->content.link_target->name);
+    else if (node->type == SYMLINK_TYPE)
+        fprintf(fp, "%s\n", node->content.link_target ? node->content.link_target->name : "");
     for (int i = 0; i < node->child_count; i++) {
         write_node(fp, node->children[i]);
     }
