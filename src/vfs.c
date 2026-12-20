@@ -521,8 +521,8 @@ static Node* read_node(FILE *fp, Node *parent, unsigned int depth) {
 
     if (type == FILE_TYPE || type == SYMLINK_TYPE) {
         char value[1024];
-        size_t capacity = type == FILE_TYPE ? sizeof(value) : MAX_NAME_LEN;
-        if (!read_line_value(fp, value, capacity)) {
+        if (!read_line_value(fp, value, sizeof(value)) ||
+            (type == SYMLINK_TYPE && strlen(value) >= MAX_NAME_LEN)) {
             free_unresolved_tree(node);
             return NULL;
         }
