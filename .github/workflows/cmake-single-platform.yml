@@ -1,4 +1,4 @@
-name: Build C virtual file system
+name: Build and test C virtual file system
 
 on:
   push:
@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 jobs:
-  build:
+  build-and-test:
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
@@ -19,11 +19,13 @@ jobs:
       - name: Install build tools
         run: sudo apt-get update && sudo apt-get install --yes build-essential
 
-      - name: Build with Make
-        run: make
+      - name: Build with address and undefined-behavior sanitizers
+        run: make clean && make CFLAGS="-Wall -Wextra -g -fsanitize=address,undefined -fno-omit-frame-pointer"
 
-      - name: Smoke test command loop
-        run: printf "pwd\nmkdir ci-check\nls\nexit\n" | ./vfs
+      - name: Run command and persistence smoke tests
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+        run: bash tests/smoke.sh
 
       - name: Clean generated binary
         run: make clean
