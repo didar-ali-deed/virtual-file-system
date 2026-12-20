@@ -7,6 +7,27 @@
 Node* root = NULL;
 Node* current = NULL;
 
+static int valid_entry_name(const char *name) {
+    return name != NULL && name[0] != '\0' && strlen(name) < MAX_NAME_LEN &&
+           strcmp(name, ".") != 0 && strcmp(name, "..") != 0 && strchr(name, '/') == NULL;
+}
+static int is_descendant_or_self(const Node *node, const Node *ancestor) {
+    for (const Node *cursor = node; cursor != NULL; cursor = cursor->parent)
+        if (cursor == ancestor) return 1;
+    return 0;
+}
+static void clear_links_to_subtree(Node *scan, const Node *doomed) {
+    if (scan == NULL || scan->type != DIR_TYPE) return;
+    for (int i = 0; i < scan->child_count; i++) {
+        Node *child = scan->children[i];
+        if (child->type == SYMLINK_TYPE && child->content.link_target != NULL &&
+            is_descendant_or_self(child->content.link_target, doomed))
+            child->content.link_target = NULL;
+        else if (child->type == DIR_TYPE)
+            clear_links_to_subtree(child, doomed);
+    }
+}
+
 void format_permissions(int perm, char* out) {
     out[0] = (perm & 0400) ? 'r' : '-';
     out[1] = (perm & 0200) ? 'w' : '-';
@@ -21,28 +42,32 @@ void format_permissions(int perm, char* out) {
 }
 
 
-void init_fs() {
-    root = (Node*)malloc(sizeof(Node));
-    strcpy(root->name, "/");
+void init_fs(void) {
+    root = (Node*)calloc(1, sizeof(Node));
+    if (root == NULL) { current = NULL; return; }
+    snprintf(root->name, sizeof(root->name), "/");
     root->type = DIR_TYPE;
-    strcpy(root->owner, "root");
+    snprintf(root->owner, sizeof(root->owner), "root");
     root->permissions = 0755;
     root->created = root->modified = time(NULL);
-    root->parent = NULL;
-    root->child_count = 0;
-    memset(&root->content, 0, sizeof(root->content));
     current = root;
 }
+}
 void mkdir_vfs(const char* name) {
+    if (current == NULL || !valid_entry_name(name)) {
+        printf("Invalid directory name.\n");
+        return;
+    }
     if (current->child_count >= MAX_CHILDREN) {
         printf("Directory full!\n");
         return;
     }
 
-    Node* dir = (Node*)malloc(sizeof(Node));
-    strcpy(dir->name, name);
+    Node* dir = (Node*)calloc(1, sizeof(Node));
+    if (dir == NULL) { printf("Out of memory.\n"); return; }
+    snprintf(dir->name, sizeof(dir->name), "%s", name);
     dir->type = DIR_TYPE;
-    strcpy(dir->owner, "user");
+    snprintf(dir->owner, sizeof(dir->owner), "user");
     dir->permissions = 0755;
     dir->created = dir->modified = time(NULL);
     dir->parent = current;
@@ -54,21 +79,26 @@ void mkdir_vfs(const char* name) {
 }
 
 void touch_vfs(const char* name) {
+    if (current == NULL || !valid_entry_name(name)) {
+        printf("Invalid file name.\n");
+        return;
+    }
     if (current->child_count >= MAX_CHILDREN) {
         printf("Directory full!\n");
         return;
     }
 
-    Node* file = (Node*)malloc(sizeof(Node));
-    strcpy(file->name, name);
+    Node* file = (Node*)calloc(1, sizeof(Node));
+    if (file == NULL) { printf("Out of memory.\n"); return; }
+    snprintf(file->name, sizeof(file->name), "%s", name);
     file->type = FILE_TYPE;
-    strcpy(file->owner, "user");
+    snprintf(file->owner, sizeof(file->owner), "user");
     file->permissions = 0644;
     file->created = file->modified = time(NULL);
     file->parent = current;
     file->child_count = 0;
     file->content.file_content = strdup("");
-
+    if (file->content.file_content == NULL) { free(file); printf("Out of memory.\n"); return; }
     current->children[current->child_count++] = file;
 }
 
@@ -131,7 +161,7 @@ void cd_vfs(const char* name) {
             // If symbolic link to directory, follow it
             if (child->type == SYMLINK_TYPE) {
                 Node* target = child->content.link_target;
-                if (target->type == DIR_TYPE) {
+                if (target != NULL && target->type == DIR_TYPE) {
                     current = target;
                     return;
                 } else {
@@ -193,49 +223,60 @@ void rmdir_vfs(const char* name) {
 }
 
 void rm_vfs(const char* name) {
+    if (current == NULL) return;
     for (int i = 0; i < current->child_count; i++) {
         Node* child = current->children[i];
         if (strcmp(child->name, name) == 0) {
+            if (child->type == DIR_TYPE && is_descendant_or_self(current, child)) {
+                printf("Cannot remove a directory containing the current working directory.\n");
+                return;
+            }
+            clear_links_to_subtree(root, child);
             remove_node(child);
             remove_child(current, i);
             return;
         }
     }
-
     printf("File or directory not found: %s\n", name);
 }
 
 Node* clone_node(Node* original) {
-    Node* copy = (Node*)malloc(sizeof(Node));
-    strcpy(copy->name, original->name);
+    if (original == NULL) return NULL;
+    Node* copy = (Node*)calloc(1, sizeof(Node));
+    if (copy == NULL) return NULL;
+    snprintf(copy->name, sizeof(copy->name), "%s", original->name);
     copy->type = original->type;
-    strcpy(copy->owner, original->owner);
+    snprintf(copy->owner, sizeof(copy->owner), "%s", original->owner);
     copy->permissions = original->permissions;
     copy->created = copy->modified = time(NULL);
     copy->child_count = 0;
     copy->parent = NULL;
 
     if (original->type == FILE_TYPE) {
-        copy->content.file_content = strdup(original->content.file_content);
-
+        copy->content.file_content = strdup(original->content.file_content ? original->content.file_content : "");
+        if (copy->content.file_content == NULL) { free(copy); return NULL; }
+    } else if (original->type == SYMLINK_TYPE) {
+        copy->content.link_target = original->content.link_target;
     } else {
-        memset(&copy->content, 0, sizeof(copy->content));
         for (int i = 0; i < original->child_count; i++) {
             Node* child_copy = clone_node(original->children[i]);
+            if (child_copy == NULL) { remove_node(copy); return NULL; }
             child_copy->parent = copy;
             copy->children[copy->child_count++] = child_copy;
         }
     }
-
     return copy;
 }
 
 void cp_vfs(const char* src_name, const char* dest_name) {
+    if (current == NULL || !valid_entry_name(dest_name)) { printf("Invalid destination name.\n"); return; }
+    if (current->child_count >= MAX_CHILDREN) { printf("Directory full!\n"); return; }
     for (int i = 0; i < current->child_count; i++) {
         Node* src = current->children[i];
         if (strcmp(src->name, src_name) == 0) {
             Node* copy = clone_node(src);
-            strcpy(copy->name, dest_name);
+            if (copy == NULL) { printf("Unable to copy entry: out of memory.\n"); return; }
+            snprintf(copy->name, sizeof(copy->name), "%s", dest_name);
             copy->parent = current;
             current->children[current->child_count++] = copy;
             return;
@@ -246,10 +287,12 @@ void cp_vfs(const char* src_name, const char* dest_name) {
 }
 
 void mv_vfs(const char* src_name, const char* dest_name) {
+    if (current == NULL || !valid_entry_name(dest_name)) { printf("Invalid destination name.\n"); return; }
     for (int i = 0; i < current->child_count; i++) {
         Node* src = current->children[i];
         if (strcmp(src->name, src_name) == 0) {
-            strcpy(src->name, dest_name);
+            snprintf(src->name, sizeof(src->name), "%s", dest_name);
+            src->modified = time(NULL);
             return;
         }
     }
@@ -270,10 +313,14 @@ void chmod_vfs(const char* name, int mode) {
 }
 
 void chown_vfs(const char* name, const char* owner) {
+    if (owner == NULL || owner[0] == '\0' || strlen(owner) >= sizeof(((Node*)0)->owner)) {
+        printf("Invalid owner name.\n");
+        return;
+    }
     for (int i = 0; i < current->child_count; i++) {
         Node* child = current->children[i];
         if (strcmp(child->name, name) == 0) {
-            strcpy(child->owner, owner);
+            snprintf(child->owner, sizeof(child->owner), "%s", owner);
             child->modified = time(NULL);
             return;
         }
@@ -317,6 +364,7 @@ void find_vfs(const char* name) {
 }
 
 void ln_vfs(const char* target_name, const char* link_name) {
+    if (current == NULL || !valid_entry_name(link_name)) { printf("Invalid symbolic link name.\n"); return; }
     for (int i = 0; i < current->child_count; i++) {
         Node* target = current->children[i];
         if (strcmp(target->name, target_name) == 0) {
@@ -325,10 +373,11 @@ void ln_vfs(const char* target_name, const char* link_name) {
                 return;
             }
 
-            Node* link = (Node*)malloc(sizeof(Node));
-            strcpy(link->name, link_name);
+            Node* link = (Node*)calloc(1, sizeof(Node));
+            if (link == NULL) { printf("Out of memory.\n"); return; }
+            snprintf(link->name, sizeof(link->name), "%s", link_name);
             link->type = SYMLINK_TYPE;
-            strcpy(link->owner, "user");
+            snprintf(link->owner, sizeof(link->owner), "user");
             link->permissions = 0777;
             link->created = link->modified = time(NULL);
             link->parent = current;
