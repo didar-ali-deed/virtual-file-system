@@ -453,88 +453,128 @@ void save_fs(const char* filename) {
     printf("File system saved to %s\n", filename);
 }
 
-Node* read_node(FILE* fp, Node* parent) {
-    char name[MAX_NAME_LEN];
-    int type;
-    char owner[32];
-    int perm;
-    long mod_time;
-    int children;
-    
-    if (fscanf(fp, "%s %d %s %o %ld %d\n", name, &type, owner, &perm, &mod_time, &children) != 6)
-        return NULL;
-
-    Node* node = (Node*)malloc(sizeof(Node));
-    strcpy(node->name, name);
-    node->type = type;
-    strcpy(node->owner, owner);
-    node->permissions = perm;
-    node->modified = mod_time;
-    node->created = mod_time;
-    node->parent = parent;
-    node->child_count = 0;
-
-    if (type == FILE_TYPE) {
-        char buffer[1024];
-        fgets(buffer, sizeof(buffer), fp);
-        buffer[strcspn(buffer, "\n")] = '\0'; // remove newline
-        node->content.file_content = strdup(buffer);
-    } else if (type == SYMLINK_TYPE) {
-        char target_name[64];
-        fgets(target_name, sizeof(target_name), fp);
-        target_name[strcspn(target_name, "\n")] = '\0';
-        // Symbolic link targets will be resolved after full tree is loaded
-        node->content.file_content = strdup(target_name); // temporary storage
-    } else {
-        memset(&node->content, 0, sizeof(node->content));
+static void free_unresolved_tree(Node *node) {
+    if (node == NULL) return;
+    if (node->type == DIR_TYPE) {
+        for (int i = 0; i < node->child_count; i++)
+            free_unresolved_tree(node->children[i]);
     }
+    if (node->type == FILE_TYPE || node->type == SYMLINK_TYPE)
+        free(node->content.file_content);
+    free(node);
+}
 
-    while (1) {
-        long pos = ftell(fp);
-        char check = fgetc(fp);
-        if (check == '#') {
-            fscanf(fp, "\n");
-            break;
-        } else {
-            fseek(fp, pos, SEEK_SET);
-            Node* child = read_node(fp, node);
-            if (child)
-                node->children[node->child_count++] = child;
+static int read_line_value(FILE *fp, char *buffer, size_t capacity) {
+    if (fgets(buffer, (int)capacity, fp) == NULL) return 0;
+    size_t length = strlen(buffer);
+    if (length == 0 || buffer[length - 1] != '\n') return 0;
+    buffer[length - 1] = '\0';
+    return 1;
+}
+
+static Node* read_node(FILE *fp, Node *parent, unsigned int depth) {
+    if (depth > 1024) return NULL;
+
+    char name[MAX_NAME_LEN];
+    char owner[32];
+    int type, permissions, children;
+    long modified;
+
+    if (fscanf(fp, "%63s %d %31s %o %ld %d", name, &type, owner,
+               &permissions, &modified, &children) != 6)
+        return NULL;
+    if (fgetc(fp) != '\n') return NULL;
+    if (type < FILE_TYPE || type > SYMLINK_TYPE ||
+        permissions < 0 || permissions > 0777 ||
+        children < 0 || children > MAX_CHILDREN)
+        return NULL;
+    if (parent == NULL) {
+        if (strcmp(name, "/") != 0 || type != DIR_TYPE) return NULL;
+    } else if (!valid_entry_name(name)) {
+        return NULL;
+    }
+    if (type != DIR_TYPE && children != 0) return NULL;
+
+    Node *node = (Node*)calloc(1, sizeof(Node));
+    if (node == NULL) return NULL;
+    snprintf(node->name, sizeof(node->name), "%s", name);
+    snprintf(node->owner, sizeof(node->owner), "%s", owner);
+    node->type = (NodeType)type;
+    node->permissions = permissions;
+    node->created = node->modified = (time_t)modified;
+    node->parent = parent;
+
+    if (type == FILE_TYPE || type == SYMLINK_TYPE) {
+        char value[1024];
+        size_t capacity = type == FILE_TYPE ? sizeof(value) : MAX_NAME_LEN;
+        if (!read_line_value(fp, value, capacity)) {
+            free_unresolved_tree(node);
+            return NULL;
+        }
+        node->content.file_content = strdup(value);
+        if (node->content.file_content == NULL) {
+            free_unresolved_tree(node);
+            return NULL;
         }
     }
 
+    for (int i = 0; i < children; i++) {
+        Node *child = read_node(fp, node, depth + 1);
+        if (child == NULL) {
+            free_unresolved_tree(node);
+            return NULL;
+        }
+        node->children[node->child_count++] = child;
+    }
+
+    char marker[4];
+    if (fgets(marker, sizeof(marker), fp) == NULL ||
+        (strcmp(marker, "#\n") != 0 && strcmp(marker, "#\r\n") != 0)) {
+        free_unresolved_tree(node);
+        return NULL;
+    }
     return node;
 }
 
-void resolve_symlinks(Node* node) {
+static void resolve_symlinks(Node *node) {
+    if (node == NULL) return;
     if (node->type == SYMLINK_TYPE && node->content.file_content != NULL) {
-        char* name = node->content.file_content;
-    
-        for (int i = 0; i < node->parent->child_count; i++) {
-            Node* sibling = node->parent->children[i];
-            if (strcmp(sibling->name, name) == 0) {
-                free(node->content.file_content);
-                node->content.link_target = sibling;
-                break;
+        char *target_name = node->content.file_content;
+        Node *target = NULL;
+        if (node->parent != NULL) {
+            for (int i = 0; i < node->parent->child_count; i++) {
+                Node *sibling = node->parent->children[i];
+                if (sibling != node && strcmp(sibling->name, target_name) == 0) {
+                    target = sibling;
+                    break;
+                }
             }
         }
+        free(target_name);
+        node->content.link_target = target;
     }
-    
-
     for (int i = 0; i < node->child_count; i++)
         resolve_symlinks(node->children[i]);
 }
 
-void load_fs(const char* filename) {
-    FILE* fp = fopen(filename, "r");
-    if (!fp) {
+void load_fs(const char *filename) {
+    FILE *fp = fopen(filename, "r");
+    if (fp == NULL) {
         printf("Failed to load file system.\n");
         return;
     }
-    root = read_node(fp, NULL);
-    current = root;
-    resolve_symlinks(root);
+
+    Node *loaded_root = read_node(fp, NULL, 0);
     fclose(fp);
+    if (loaded_root == NULL || loaded_root->type != DIR_TYPE) {
+        free_unresolved_tree(loaded_root);
+        printf("Invalid or corrupted file system image; current state was not changed.\n");
+        return;
+    }
+
+    resolve_symlinks(loaded_root);
+    if (root != NULL) remove_node(root);
+    root = loaded_root;
+    current = root;
     printf("File system loaded from %s\n", filename);
 }
-
