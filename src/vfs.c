@@ -52,7 +52,7 @@ void init_fs(void) {
     root->created = root->modified = time(NULL);
     current = root;
 }
-}
+
 void mkdir_vfs(const char* name) {
     if (current == NULL || !valid_entry_name(name)) {
         printf("Invalid directory name.\n");
